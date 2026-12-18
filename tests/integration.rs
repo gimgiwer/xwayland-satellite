@@ -378,6 +378,7 @@ impl Fixture {
 xcb::atoms_struct! {
     struct Atoms {
         wm_protocols => b"WM_PROTOCOLS",
+        wm_take_focus => b"WM_TAKE_FOCUS",
         net_active_window => b"_NET_ACTIVE_WINDOW",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
@@ -1161,6 +1162,143 @@ fn activation_x11_to_x11() {
 }
 
 #[test]
+fn keyboard_focus_tracks_wm_protocols_changes() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.wm_protocols,
+        &[conn.atoms.wm_take_focus],
+    );
+    let id = f.map_as_toplevel(&mut conn, window);
+    let check_take_focus = |conn: &mut Connection| {
+        let xcb::Event::X(x::Event::ClientMessage(event)) = conn.await_event() else {
+            panic!("expected WM_TAKE_FOCUS");
+        };
+        assert_eq!(event.window(), window);
+        assert_eq!(event.r#type(), conn.atoms.wm_protocols);
+        assert!(
+            matches!(event.data(), x::ClientMessageData::Data32(data) if data[0] == conn.atoms.wm_take_focus.resource_id())
+        );
+    };
+    check_take_focus(&mut conn);
+    conn.send_and_check_request(&x::DeleteProperty {
+        window,
+        property: conn.atoms.wm_protocols,
+    })
+    .unwrap();
+    f.wait_and_dispatch();
+    f.testwl.focus_toplevel(id);
+    f.wait_and_dispatch();
+    assert!(conn.poll_for_event().unwrap().is_none());
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.wm_protocols,
+        &[conn.atoms.wm_take_focus],
+    );
+    f.wait_and_dispatch();
+    f.testwl.focus_toplevel(id);
+    check_take_focus(&mut conn);
+}
+
+#[test]
+fn managed_menu_keeps_focus_on_its_parent() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let parent = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, parent);
+    let menu = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    conn.set_property(
+        menu,
+        x::ATOM_ATOM,
+        conn.atoms.win_type,
+        &[conn.atoms.win_type_popup_menu],
+    );
+    conn.set_property(menu, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[1u32, 1]);
+    f.map_as_popup(&mut conn, menu);
+    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), parent);
+}
+
+#[test]
+fn malformed_window_properties_do_not_interrupt_mapping() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_WM_SIZE_HINTS,
+        x::ATOM_WM_NORMAL_HINTS,
+        &[0x30u32],
+    );
+    conn.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[0x41u32]);
+    conn.set_property(
+        window,
+        conn.atoms.motif_wm_hints,
+        conn.atoms.motif_wm_hints,
+        &[0x03u32],
+    );
+    conn.set_property(window, x::ATOM_ATOM, conn.atoms.win_type, b"wrong format");
+    let id = f.map_as_toplevel(&mut conn, window);
+    conn.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, &[123u32]);
+    conn.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, b"wrong format");
+    f.wait_and_dispatch();
+    conn.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"valid");
+    f.wait_and_dispatch();
+    let data = f.testwl.get_surface_data(id).unwrap().toplevel();
+    assert_eq!(data.title.as_deref(), Some("valid"));
+    assert_eq!((data.min_size, data.max_size), (None, None));
+}
+
+#[test]
+fn unmap_tolerates_an_empty_active_window() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, window);
+    conn.set_property::<x::Window>(conn.root, x::ATOM_WINDOW, conn.atoms.net_active_window, &[]);
+    conn.unmap_window(window);
+    f.wait_and_dispatch();
+    let next = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, next);
+    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), next);
+}
+
+#[test]
+fn override_redirect_unmap_releases_property_events() {
+    let mut f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, true);
+    conn.map_window(window);
+    f.wait_and_dispatch();
+    let mapped = conn.get_reply(&x::GetWindowAttributes { window });
+    assert!(
+        mapped
+            .all_event_masks()
+            .contains(x::EventMask::PROPERTY_CHANGE)
+    );
+    conn.unmap_window(window);
+    f.wait_and_dispatch();
+    let attrs = conn.get_reply(&x::GetWindowAttributes { window });
+    assert!(
+        !attrs
+            .all_event_masks()
+            .contains(x::EventMask::PROPERTY_CHANGE)
+    );
+    let state = conn.get_reply(&x::GetProperty {
+        delete: false,
+        window,
+        property: conn.atoms.wm_state,
+        r#type: x::ATOM_ANY,
+        long_offset: 0,
+        long_length: 2,
+    });
+    assert_eq!(state.r#type(), x::ATOM_NONE);
+}
+
+#[test]
 fn quick_delete() {
     let mut f = Fixture::new();
     let connection = Connection::new(&f.display);
@@ -1808,6 +1946,9 @@ fn primary_output() {
         .find(|o| ![output1, output2].contains(o))
         .unwrap();
     f.expect_primary_output(&conn, output3);
+
+    f.testwl.unfocus_toplevel();
+    f.expect_primary_output(&conn, xcb::randr::Output::none());
 }
 
 #[test]

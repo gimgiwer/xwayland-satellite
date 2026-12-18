@@ -104,6 +104,7 @@ where
 struct WindowAttributes {
     accepts_input: bool,
     has_take_focus: bool,
+    is_menu: bool,
     override_redirect: bool,
     role: WindowRole,
     dims: WindowDims,
@@ -1297,6 +1298,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         let attrs = &mut self.world.get::<&mut WindowData>(id).unwrap().attrs;
         attrs.has_take_focus = has_take_focus;
+    }
+
+    pub(crate) fn set_win_is_menu(&mut self, window: x::Window, is_menu: bool) {
+        let Some(id) = self.windows.get(&window).copied() else {
+            return;
+        };
+
+        let attrs = &mut self.world.get::<&mut WindowData>(id).unwrap().attrs;
+        attrs.is_menu = is_menu;
+    }
+
+    pub(crate) fn is_override_redirect(&self, window: x::Window) -> bool {
+        let Some(id) = self.windows.get(&window).copied() else {
+            return false;
+        };
+        let Ok(data) = self.world.get::<&WindowData>(id) else {
+            return false;
+        };
+        data.attrs.override_redirect
     }
 
     pub(crate) fn set_size_hints(&mut self, window: x::Window, hints: WmNormalHints) {
