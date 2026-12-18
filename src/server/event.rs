@@ -1659,7 +1659,7 @@ pub(super) fn update_global_output_offset(
 }
 
 #[derive(Debug)]
-pub(crate) enum OutputEvent {
+pub(super) enum OutputEvent {
     Wl(client::wl_output::Event),
     Xdg(zxdg_output_v1::Event),
 }

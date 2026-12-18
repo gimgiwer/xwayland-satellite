@@ -153,7 +153,7 @@ impl std::ops::DerefMut for MyWorld {
 }
 
 impl MyWorld {
-    pub(crate) fn read_events(&mut self) -> Vec<(Entity, ObjectEvent)> {
+    pub(super) fn read_events(&mut self) -> Vec<(Entity, ObjectEvent)> {
         let mut events = std::mem::take(&mut self.events);
         self.queued_events.retain(|rx| {
             match rx.try_recv() {
@@ -171,7 +171,7 @@ impl MyWorld {
     }
 }
 
-pub type Event<T> = <T as Proxy>::Event;
+type Event<T> = <T as Proxy>::Event;
 
 delegate_noop!(MyWorld: WlCompositor);
 delegate_noop!(MyWorld: WlSubcompositor);
@@ -302,7 +302,7 @@ push_events!(ZwpLockedPointerV1);
 push_events!(WpFractionalScaleV1);
 push_events!(ZxdgToplevelDecorationV1);
 
-pub(crate) struct LateInitObjectKey<P: Proxy> {
+pub(super) struct LateInitObjectKey<P: Proxy> {
     key: OnceLock<Entity>,
     queued_events: Mutex<Vec<P::Event>>,
     sender: Mutex<Option<mpsc::Sender<(Entity, ObjectEvent)>>>,
@@ -312,7 +312,7 @@ impl<P: Proxy> LateInitObjectKey<P>
 where
     P::Event: Into<ObjectEvent>,
 {
-    pub fn init(&self, key: Entity) {
+    pub(super) fn init(&self, key: Entity) {
         self.key.set(key).expect("Object key should not be set");
         if let Some(sender) = self.sender.lock().unwrap().take() {
             for event in self.queued_events.lock().unwrap().drain(..) {
@@ -321,7 +321,7 @@ where
         }
     }
 
-    pub fn get(&self) -> Entity {
+    pub(super) fn get(&self) -> Entity {
         self.key.get().copied().expect("Object key is not set")
     }
 
@@ -580,13 +580,13 @@ impl DataOfferHandler for MyWorld {
 
 delegate_activation!(MyWorld, ActivationData);
 
-pub struct ActivationData {
+pub(super) struct ActivationData {
     window: x::Window,
     data: RequestData,
 }
 
 impl ActivationData {
-    pub fn new(window: x::Window, data: RequestData) -> Self {
+    pub(super) fn new(window: x::Window, data: RequestData) -> Self {
         Self { window, data }
     }
 }

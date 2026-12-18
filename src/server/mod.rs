@@ -402,7 +402,7 @@ struct DmabufParams {
 }
 
 impl_event! {
-pub(crate) enum ObjectEvent {
+enum ObjectEvent {
     Surface(event::SurfaceEvents),
     Buffer(client::wl_buffer::Event),
     Seat(client::wl_seat::Event),
