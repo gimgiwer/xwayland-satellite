@@ -1239,6 +1239,13 @@ impl WindowRoleHeuristics {
             match ty {
                 x if x == window_atoms.normal => return WindowRole::Toplevel,
                 x if x == window_atoms.dialog => {
+                    let is_steam = self
+                        .wm_class
+                        .as_deref()
+                        .is_some_and(|c| c == "steam" || c == "steamwebhelper");
+                    if is_steam {
+                        return WindowRole::Toplevel;
+                    }
                     return WindowRole::new_basic(
                         self.has_transient_for && motif_no_decor && forced_size,
                     );
