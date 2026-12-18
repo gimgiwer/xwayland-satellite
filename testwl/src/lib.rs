@@ -525,7 +525,7 @@ impl Server {
         dh.create_global::<State, WlSubcompositor, _>(1, ());
         dh.create_global::<State, WlShm, _>(1, ());
         dh.create_global::<State, XdgWmBase, _>(6, ());
-        dh.create_global::<State, WlSeat, _>(5, ());
+        dh.create_global::<State, WlSeat, _>(6, ());
         dh.create_global::<State, WlDataDeviceManager, _>(3, ());
         dh.create_global::<State, ZwpPrimarySelectionDeviceManagerV1, _>(1, ());
         dh.create_global::<State, ZwpTabletManagerV2, _>(1, ());
@@ -1444,7 +1444,11 @@ impl GlobalDispatch<WlSeat, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+        seat.capabilities(
+            wl_seat::Capability::Pointer
+                | wl_seat::Capability::Keyboard
+                | wl_seat::Capability::Touch,
+        );
         state.seat = Some(seat);
     }
 }

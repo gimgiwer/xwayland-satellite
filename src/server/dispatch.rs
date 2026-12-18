@@ -144,6 +144,10 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 }
             }
             Request::<WlSurface>::Destroy => {
+                for (_, (touch, focus)) in state.world.query::<(&WlTouch, &mut TouchFocus)>().iter()
+                {
+                    focus.surface_destroyed(*entity, touch);
+                }
                 if !data.has::<x::Window>() {
                     cmd.despawn(*entity);
                 }
@@ -641,11 +645,10 @@ impl<S: X11Selection> Dispatch<WlTouch, Entity> for InnerServerState<S> {
     ) {
         match request {
             Request::<WlTouch>::Release => {
-                state
-                    .world
-                    .get::<&client::wl_touch::WlTouch>(*entity)
-                    .unwrap()
-                    .release();
+                if let Ok(client) = state.world.get::<&client::wl_touch::WlTouch>(*entity) {
+                    client.release();
+                }
+                let _ = state.world.despawn(*entity);
             }
             _ => unreachable!(),
         }
@@ -686,15 +689,17 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
                 state.world.insert(*entity, (client, server)).unwrap();
             }
             Request::<WlSeat>::GetTouch { id } => {
-                let client = {
-                    state
-                        .world
-                        .get::<&client::wl_seat::WlSeat>(*entity)
-                        .unwrap()
-                        .get_touch(&state.qh, *entity)
-                };
-                let server = data_init.init(id, *entity);
-                state.world.insert(*entity, (client, server)).unwrap();
+                let key = state.world.reserve_entity();
+                let seat = (*state
+                    .world
+                    .get::<&client::wl_seat::WlSeat>(*entity)
+                    .unwrap())
+                .clone();
+                let client = seat.get_touch(&state.qh, key);
+                let server = data_init.init(id, key);
+                state
+                    .world
+                    .spawn_at(key, (client, server, TouchFocus::new(seat)));
             }
             other => warn!("unhandled seat request: {other:?}"),
         }

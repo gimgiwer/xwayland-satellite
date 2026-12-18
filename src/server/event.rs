@@ -1050,8 +1050,57 @@ impl Event for client::wl_keyboard::Event {
     }
 }
 
+// Touch points are independent of the seat's pointer focus and of one another.
+pub(super) struct TouchFocus {
+    seat: client::wl_seat::WlSeat,
+    surfaces: HashMap<i32, Entity>,
+    frame_pending: bool,
+}
+
+impl TouchFocus {
+    pub(super) fn new(seat: client::wl_seat::WlSeat) -> Self {
+        Self {
+            seat,
+            surfaces: HashMap::new(),
+            frame_pending: false,
+        }
+    }
+
+    fn cancel(&mut self, touch: &WlTouch) {
+        if !self.surfaces.is_empty() {
+            self.surfaces.clear();
+            self.frame_pending = false;
+            touch.cancel();
+        }
+    }
+
+    pub(super) fn surface_destroyed(&mut self, surface: Entity, touch: &WlTouch) {
+        // wl_touch.cancel ends the whole gesture, even if only one surface disappeared.
+        if self.surfaces.values().any(|&key| key == surface) {
+            self.cancel(touch);
+        }
+    }
+}
+
 impl Event for client::wl_touch::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let world = &state.inner.world;
+        let Ok(mut query) = world.query_one::<(&WlTouch, &mut TouchFocus)>(target) else {
+            return;
+        };
+        let Some((touch, focus)) = query.get() else {
+            return;
+        };
+        let scales = |key| {
+            if state.inner.compositor_scaling {
+                get_surface_input_scales(world, key)
+            } else {
+                world
+                    .get::<&SurfaceScaleFactor>(key)
+                    .map(|s| (s.0, s.0))
+                    .unwrap_or((1.0, 1.0))
+            }
+        };
         match self {
             Self::Down {
                 serial,
@@ -1061,57 +1110,64 @@ impl Event for client::wl_touch::Event {
                 x,
                 y,
             } => {
-                let mut cmd = CommandBuffer::new();
-                {
-                    let connection = &mut state.connection;
-                    let world = &mut state.inner.world;
-                    let s_entity = surface.data().copied();
-                    let mut s_query = s_entity.and_then(|key| {
-                        world
-                            .query_one::<(&WlSurface, &SurfaceScaleFactor, &x::Window)>(key)
-                            .ok()
-                    });
-                    if let Some((s_surface, s_factor, window)) =
-                        s_query.as_mut().and_then(|q| q.get())
-                    {
-                        cmd.insert_one(target, *s_factor);
-                        connection.raise_to_top(*window);
-                        let touch = world.get::<&WlTouch>(target).unwrap();
-                        touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
-                    } else if let Some(&DecorationMarker { parent }) = surface.data() {
-                        drop(s_query);
-                        let seat = {
-                            let seat =
-                                &*state.world.get::<&client::wl_seat::WlSeat>(target).unwrap();
-                            seat.clone()
-                        };
-                        decoration::handle_pointer_motion(state, parent, x, y);
-                        decoration::handle_pointer_click(state, parent, &seat, serial);
-                    }
+                if let Some(&key) = surface.data::<Entity>() {
+                    let Ok(mut surface_query) = world.query_one::<(&WlSurface, &x::Window)>(key)
+                    else {
+                        return;
+                    };
+                    let Some((s_surface, window)) = surface_query.get() else {
+                        return;
+                    };
+                    focus.surfaces.insert(id, key);
+                    state.connection.raise_to_top(*window);
+                    let (sx, sy) = scales(key);
+                    touch.down(serial, time, s_surface, id, x * sx, y * sy);
+                    focus.frame_pending = true;
+                } else if let Some(&DecorationMarker { parent }) = surface.data() {
+                    let seat = focus.seat.clone();
+                    drop(query);
+                    decoration::handle_pointer_motion(state, parent, x, y);
+                    decoration::handle_pointer_click(state, parent, &seat, serial);
                 }
-                cmd.run_on(&mut state.world);
             }
             Self::Motion { time, id, x, y } => {
-                let Ok((touch, scale)) = state
-                    .world
-                    .query_one_mut::<(&WlTouch, &SurfaceScaleFactor)>(target)
-                else {
+                let Some(&key) = focus.surfaces.get(&id) else {
                     return;
                 };
-                touch.motion(time, id, x * scale.0, y * scale.0);
+                if world.get::<&WlSurface>(key).is_err() {
+                    return;
+                }
+                let (sx, sy) = scales(key);
+                touch.motion(time, id, x * sx, y * sy);
+                focus.frame_pending = true;
             }
-            _ => {
-                let touch = state.world.get::<&WlTouch>(target).unwrap();
-                simple_event_shunt! {
-                    touch, self => [
-                        Up { serial, time, id },
-                        Frame,
-                        Cancel,
-                        Shape { id, major, minor },
-                        Orientation { id, orientation }
-                    ]
+            Self::Up { serial, time, id } => {
+                if focus.surfaces.remove(&id).is_some() {
+                    touch.up(serial, time, id);
+                    focus.frame_pending = true;
                 }
             }
+            Self::Cancel => focus.cancel(touch),
+            Self::Frame => {
+                if std::mem::take(&mut focus.frame_pending) {
+                    touch.frame();
+                }
+            }
+            Self::Shape { id, major, minor } => {
+                if let Some(&key) = focus.surfaces.get(&id)
+                    && let Ok(scale) = world.get::<&SurfaceScaleFactor>(key)
+                {
+                    touch.shape(id, major * scale.0, minor * scale.0);
+                    focus.frame_pending = true;
+                }
+            }
+            Self::Orientation { id, orientation } => {
+                if focus.surfaces.contains_key(&id) {
+                    touch.orientation(id, orientation);
+                    focus.frame_pending = true;
+                }
+            }
+            other => warn!("unhandled wl_touch event: {other:?}"),
         }
     }
 }
