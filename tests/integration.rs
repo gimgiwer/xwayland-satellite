@@ -225,20 +225,42 @@ impl Fixture {
     }
 
     #[track_caller]
-    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+    fn expect_x11<T: PartialEq + std::fmt::Debug>(&mut self, expected: T, read: impl Fn() -> T) {
         let start = Instant::now();
         loop {
             self.testwl.dispatch();
-            let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-            if reply.output() == expected {
+            let actual = read();
+            if actual == expected || start.elapsed() >= Duration::from_secs(2) {
+                assert_eq!(actual, expected);
                 return;
-            }
-            if start.elapsed() >= Duration::from_secs(2) {
-                assert_eq!(reply.output(), expected);
             }
             let timeout = timespec_from_millis(5);
             poll(&mut [self.pollfd.clone()], Some(&timeout)).unwrap();
         }
+    }
+
+    #[track_caller]
+    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+        self.expect_x11(expected, || {
+            conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root })
+                .output()
+        });
+    }
+
+    #[track_caller]
+    fn expect_focus(&mut self, conn: &Connection, expected: x::Window) {
+        self.expect_x11((expected, vec![expected]), || {
+            let focus = conn.get_reply(&x::GetInputFocus {}).focus();
+            let active = conn.get_reply(&x::GetProperty {
+                delete: false,
+                window: conn.root,
+                property: conn.atoms.net_active_window,
+                r#type: x::ATOM_WINDOW,
+                long_offset: 0,
+                long_length: 1,
+            });
+            (focus, active.value::<x::Window>().to_vec())
+        });
     }
 
     fn configure_and_verify_new_toplevel(
@@ -1074,83 +1096,40 @@ fn window_properties_after_reparent() {
 #[test]
 fn input_focus() {
     let mut f = Fixture::new();
-    let mut connection = Connection::new(&f.display);
+    let mut conn = Connection::new(&f.display);
+    let win1 = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface1 = f.map_as_toplevel(&mut conn, win1);
+    f.expect_focus(&conn, win1);
+    let win2 = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface2 = f.map_as_toplevel(&mut conn, win2);
+    f.expect_focus(&conn, win2);
 
-    let wm_state = connection.atoms.wm_state;
-
-    let conn = std::cell::RefCell::new(&mut connection);
-    let check_focus = |win: x::Window| {
-        let connection = conn.borrow();
-        let focus = connection.get_reply(&x::GetInputFocus {}).focus();
-        assert_eq!(win, focus);
-
-        let reply = connection.get_reply(&x::GetProperty {
+    // Some fullscreen clients minimize themselves when they lose focus.
+    let wm_state = conn.atoms.wm_state;
+    conn.set_property(win1, wm_state, wm_state, &[WmState::Iconic as u32, 0]);
+    f.testwl.focus_toplevel(surface1);
+    f.expect_focus(&conn, win1);
+    f.expect_x11(Some(WmState::Normal), || {
+        conn.get_reply(&x::GetProperty {
             delete: false,
-            window: connection.root,
-            property: connection.atoms.net_active_window,
-            r#type: x::ATOM_WINDOW,
+            window: win1,
+            property: wm_state,
+            r#type: wm_state,
             long_offset: 0,
             long_length: 1,
-        });
-
-        assert_eq!(&[win], reply.value::<x::Window>());
-    };
-
-    let mut create_win = || {
-        let mut connection = conn.borrow_mut();
-        let win = connection.new_window(connection.root, 0, 0, 20, 20, false);
-        connection.map_window(win);
-        f.wait_and_dispatch();
-        let surface = f
-            .testwl
-            .last_created_surface_id()
-            .expect("No surface created!");
-        f.configure_and_verify_new_toplevel(&mut connection, win, surface);
-        (win, surface)
-    };
-
-    let (win1, surface1) = create_win();
-    check_focus(win1);
-    let (win2, surface2) = create_win();
-    check_focus(win2);
-
-    // Simulate exclusive fullscreen clients that set window state to mimized on focus loss
-    conn.borrow()
-        .set_property(win1, wm_state, wm_state, &[WmState::Iconic as u32, 0]);
-
-    f.testwl.focus_toplevel(surface1);
-    // Seems the event doesn't get caught by wait_and_dispatch...
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(win1);
-    assert_eq!(
-        conn.borrow()
-            .get_reply(&x::GetProperty {
-                delete: false,
-                window: win1,
-                property: wm_state,
-                r#type: wm_state,
-                long_offset: 0,
-                long_length: 1,
-            })
-            .value::<u32>()
-            .first()
-            .and_then(|state| WmState::try_from(*state).ok()),
-        Some(WmState::Normal)
-    );
+        })
+        .value::<u32>()
+        .first()
+        .and_then(|state| WmState::try_from(*state).ok())
+    });
 
     f.testwl.unfocus_toplevel();
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(x::WINDOW_NONE);
-
+    f.expect_focus(&conn, x::WINDOW_NONE);
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(win2);
-
-    conn.borrow().destroy_window(win2);
-    f.wait_and_dispatch();
-    check_focus(x::WINDOW_NONE);
-
-    f.wm_delete_window(&mut connection, win1, surface1);
+    f.expect_focus(&conn, win2);
+    conn.destroy_window(win2);
+    f.expect_focus(&conn, x::WINDOW_NONE);
+    f.wm_delete_window(&mut conn, win1, surface1);
 }
 
 #[test]
@@ -1164,7 +1143,7 @@ fn activation_x11_to_x11() {
     let surface2 = f.map_as_toplevel(&mut connection, window2);
 
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(Duration::from_millis(10));
+    f.expect_focus(&connection, window2);
     connection.send_client_message(&x::ClientMessageEvent::new(
         window1,
         connection.atoms.net_active_window,
@@ -1643,7 +1622,6 @@ fn copy_from_wayland() {
         assert_ne!(atom, x::ATOM_NONE);
         assert!(targets.contains(&atom));
 
-        std::thread::sleep(std::time::Duration::from_millis(50));
         connection
             .send_and_check_request(&x::ConvertSelection {
                 requestor: window,
