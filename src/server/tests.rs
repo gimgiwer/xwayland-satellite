@@ -1818,6 +1818,52 @@ fn raise_window_on_pointer_event() {
 }
 
 #[test]
+fn popup_defers_pointer_enter_until_first_motion() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let parent = Window::new(1);
+    let (_, parent_id) = f.create_toplevel(&comp, parent);
+    let (popup, id) = f.create_popup(&comp, PopupBuilder::new(Window::new(2), parent, parent_id));
+
+    f.testwl.move_pointer_to(id, 3.0, 4.0);
+    f.run();
+    f.run();
+    assert!(
+        !pointer
+            .data
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Ev::<WlPointer>::Enter { .. }))
+    );
+
+    f.testwl.pointer().motion(42, 7.0, 8.0);
+    f.testwl.pointer().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+
+    let events = pointer.data.events.lock().unwrap();
+    let mut events = events
+        .iter()
+        .filter(|e| !matches!(e, Ev::<WlPointer>::Frame));
+    assert!(matches!(events.next(), Some(Ev::<WlPointer>::Enter {
+        surface, surface_x: 3.0, surface_y: 4.0, ..
+    }) if surface == &popup.obj));
+    assert!(matches!(
+        events.next(),
+        Some(Ev::<WlPointer>::Motion {
+            time: 42,
+            surface_x: 7.0,
+            surface_y: 8.0
+        })
+    ));
+    assert!(events.next().is_none());
+}
+
+#[test]
 fn pointer_button_after_unmap() {
     use s_proto::wl_pointer::ButtonState;
 
