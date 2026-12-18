@@ -273,8 +273,8 @@ impl super::XConnection for FakeXConnection {
         );
     }
 
-    fn unmap_window(&mut self, _: x::Window) {
-        todo!()
+    fn unmap_window(&mut self, window: x::Window) {
+        self.window_mut(window).mapped = false;
     }
 }
 
@@ -1264,6 +1264,12 @@ fn popup_flow_simple() {
         &compositor,
         PopupBuilder::new(win_popup, win_toplevel, toplevel_id),
     );
+
+    assert!(f.connection().windows[&win_popup].mapped);
+    f.testwl.popup_done(popup_id);
+    f.run();
+    assert!(!f.connection().windows[&win_popup].mapped);
+    assert!(f.connection().windows[&win_toplevel].mapped);
 
     f.satellite.unmap_window(win_popup);
     f.satellite.destroy_window(win_popup);

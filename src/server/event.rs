@@ -563,7 +563,7 @@ impl SurfaceEvents {
                 debug!("xdg_popup::PopupDone received for {window:?}");
                 state.connection.unmap_window(window);
             }
-            other => todo!("{other:?}"),
+            other => warn!("unhandled xdg popup event: {other:?}"),
         }
     }
 }
