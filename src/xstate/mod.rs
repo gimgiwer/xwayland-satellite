@@ -242,6 +242,7 @@ impl XState {
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
+        r.update_xft_dpi_resource(r.settings.xft_dpi());
         r
     }
 

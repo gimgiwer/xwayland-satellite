@@ -2794,6 +2794,13 @@ fn xsettings_fractional_scale() {
 }
 
 #[test]
+fn xft_dpi_is_available_before_the_first_output() {
+    let f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    assert_eq!(conn.get_resource_manager(), b"Xft.dpi:\t96\n");
+}
+
+#[test]
 fn resource_manager_scale() {
     let mut f = Fixture::new_preset(|testwl| {
         testwl.enable_fractional_scale();
