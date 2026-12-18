@@ -1942,7 +1942,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
 
         if let Some(parent) = window.attrs.transient_for {
-            // TODO: handle transient_for window not being mapped/not a toplevel
+            // xdg-shell only accepts mapped toplevels as transient parents.
             'b: {
                 let Some(parent_id) = self.windows.get(&parent).copied() else {
                     warn!(

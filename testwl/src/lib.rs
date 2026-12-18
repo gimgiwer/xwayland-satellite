@@ -1841,7 +1841,7 @@ impl Dispatch<XdgSurface, SurfaceId> for State {
                     .size
                     .is_none_or(|size| size.x <= 0 || size.y <= 0)
                 {
-                    // TODO: figure out why the client.kill here doesn't make satellite print the error message
+                    // Log here because satellite may miss the error on disconnect.
                     let message =
                         format!("positioner had an invalid size {:?}", positioner_state.size);
                     eprintln!("{message}");
@@ -1941,7 +1941,7 @@ impl Dispatch<XdgPositioner, ()> for State {
         match request {
             xdg_positioner::Request::SetSize { width, height } => {
                 if width <= 0 || height <= 0 {
-                    // TODO: figure out why the client.kill here doesn't make satellite print the error message
+                    // Log here because satellite may miss the error on disconnect.
                     let message = format!("positioner had an invalid size {width}x{height}");
                     eprintln!("{message}");
                     client.kill(
@@ -2285,8 +2285,7 @@ impl Dispatch<WlSurface, ()> for State {
                 data.buffer = buffer;
             }
             Frame { callback } => {
-                // XXX: calling done immediately will cause wayland_backend to panic,
-                // report upstream
+                // Delay done until dispatch completes. Sending it here triggers a backend panic.
                 state.callbacks.push(data_init.init(callback, ()));
             }
             DamageBuffer {

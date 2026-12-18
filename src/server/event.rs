@@ -508,7 +508,6 @@ impl SurfaceEvents {
                 let window = *data.get::<&x::Window>().unwrap();
                 state.close_x_window(window);
             }
-            // TODO: support capabilities (minimize, maximize, etc)
             xdg_toplevel::Event::WmCapabilities { .. } => {}
             xdg_toplevel::Event::ConfigureBounds { .. } => {}
             ref other => warn!("unhandled xdgtoplevel event: {other:?}"),

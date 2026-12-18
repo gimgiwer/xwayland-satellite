@@ -1851,11 +1851,10 @@ fn unplugging_an_entered_output_moves_the_x11_window() {
     assert_eq!(geometry().x(), 0);
 }
 
-// TODO: this test doesn't actually match real behavior for some reason...
+// This fixture checks surface-local coordinates with wl_output only.
 #[test]
 fn different_output_position() {
     let mut f = Fixture::new();
-    //f.testwl.enable_xdg_output_manager();
     let mut connection = Connection::new(&f.display);
 
     let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
@@ -1877,7 +1876,6 @@ fn different_output_position() {
     assert_eq!(reply.win_y(), 10);
 
     let output = f.create_output(100, 0);
-    //f.testwl.move_xdg_output(&output, 100, 0);
     f.testwl.move_surface_to_output(surface, &output);
     f.testwl.move_pointer_to(surface, 150.0, 12.0);
     f.wait_and_dispatch();
