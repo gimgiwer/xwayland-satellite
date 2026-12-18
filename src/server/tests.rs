@@ -35,6 +35,7 @@ use wayland_protocols::{
     wp::{
         linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         pointer_constraints::zv1::client::{
+            zwp_confined_pointer_v1::ZwpConfinedPointerV1,
             zwp_locked_pointer_v1::ZwpLockedPointerV1,
             zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
         },
@@ -3358,6 +3359,7 @@ fn scaled_pointer_lock_position_hint() {
         },
     );
     locked_pointer.set_cursor_position_hint(75.0, 75.0);
+    surface.commit();
     f.run();
     f.run();
 
@@ -3369,6 +3371,21 @@ fn scaled_pointer_lock_position_hint() {
     assert_eq!(
         lock_data.cursor_hint,
         Some(testwl::Vec2f { x: 50.0, y: 50.0 })
+    );
+    let fractional = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap();
+    fractional.preferred_scale(240);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().cursor_hint,
+        Some(testwl::Vec2f { x: 37.5, y: 37.5 })
     );
 }
 
@@ -4160,52 +4177,54 @@ fn test_base_scale_override() {
 
 #[test]
 fn input_region_scaling() {
-    let (mut f, comp) = TestFixture::new_with_compositor();
-    f.satellite.compositor_scaling = true;
-    let win = Window::new(1);
-    let (surface, id) = f.create_toplevel(&comp, win);
+    for compositor_scaling in [false, true] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        f.satellite.compositor_scaling = compositor_scaling;
+        let win = Window::new(1);
+        let (surface, id) = f.create_toplevel(&comp, win);
 
-    let surface_entity = f.satellite.windows[&win];
-    f.satellite
-        .world
-        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
-        .unwrap()
-        .0 = 2.0;
+        let surface_entity = f.satellite.windows[&win];
+        f.satellite
+            .world
+            .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+            .unwrap()
+            .0 = 2.0;
 
-    let region = comp.create_region();
-    region
-        .send_request(Req::<WlRegion>::Add {
-            x: 20,
-            y: 40,
-            width: 200,
-            height: 100,
-        })
-        .unwrap();
+        let region = comp.create_region();
+        region
+            .send_request(Req::<WlRegion>::Add {
+                x: 20,
+                y: 40,
+                width: 200,
+                height: 100,
+            })
+            .unwrap();
 
-    surface
-        .send_request(Req::<WlSurface>::SetInputRegion {
-            region: Some(region.obj.clone()),
-        })
-        .unwrap();
-    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion {
+                region: Some(region.obj.clone()),
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
 
-    f.run();
-    f.run();
+        f.run();
+        f.run();
 
-    let surface_data = f.testwl.get_surface_data(id).unwrap();
-    // A scale factor of 2.0 downsamples [20, 40, 200, 100] to [10, 20, 100, 50].
-    assert_eq!(surface_data.input_region, Some(vec![(10, 20, 100, 50)]));
+        let surface_data = f.testwl.get_surface_data(id).unwrap();
+        // A scale factor of 2.0 downsamples [20, 40, 200, 100] to [10, 20, 100, 50].
+        assert_eq!(surface_data.input_region, Some(vec![(10, 20, 100, 50)]));
 
-    surface
-        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
-        .unwrap();
-    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
 
-    f.run();
-    f.run();
+        f.run();
+        f.run();
 
-    let surface_data = f.testwl.get_surface_data(id).unwrap();
-    assert_eq!(surface_data.input_region, None);
+        let surface_data = f.testwl.get_surface_data(id).unwrap();
+        assert_eq!(surface_data.input_region, None);
+    }
 }
 
 #[test]
@@ -4834,4 +4853,455 @@ fn moving_an_output_recomputes_rounded_mode_edges_without_xdg_output() {
     f.run();
     f.run();
     assert_eq!(width(), Some(1201));
+}
+
+#[test]
+fn pointer_lock_region_uses_surface_scale() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+    f.testwl.move_surface_to_output(id, &output);
+    f.run();
+    let region = comp.create_region();
+    region.add(4, 8, 20, 24);
+    let lock = TestObject::<ZwpLockedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::LockPointer {
+            surface: surface.obj.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.obj.clone()),
+            lifetime: WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Persistent),
+        },
+    );
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().region,
+        Some(vec![(2, 4, 10, 12)])
+    );
+    region.add(8, 8, 4, 4);
+    region.destroy();
+    output.scale(1);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().region,
+        Some(vec![(4, 8, 20, 24)])
+    );
+    let empty = comp.create_region();
+    lock.set_region(Some(&empty.obj));
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, Some(vec![]));
+    lock.set_region(None);
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+}
+
+#[test]
+fn confined_pointer_rescales_the_replacement_region() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, output) = f.new_output(0, 0);
+    let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+    f.testwl.move_surface_to_output(id, &output);
+    f.run();
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let confined = TestObject::<ZwpConfinedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::ConfinePointer {
+            surface: surface.obj.clone(),
+            pointer: pointer.obj.clone(),
+            region: None,
+            lifetime: WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Persistent),
+        },
+    );
+    confined.set_region(Some(&region.obj));
+    region.destroy();
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), Some(&vec![(2, 4, 16, 20)]));
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), Some(&vec![(1, 2, 8, 10)]));
+    confined.set_region(None);
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), None);
+}
+
+fn constrain_two_surfaces(
+    comp: &Compositor,
+    first: &WlSurface,
+    second: &WlSurface,
+    region: &WlRegion,
+    lifetime: zwp_pointer_constraints_v1::Lifetime,
+) -> (
+    TestObject<ZwpLockedPointerV1>,
+    TestObject<ZwpConfinedPointerV1>,
+) {
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let lock = TestObject::<ZwpLockedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::LockPointer {
+            surface: first.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.clone()),
+            lifetime: WEnum::Value(lifetime),
+        },
+    );
+    let confined = TestObject::<ZwpConfinedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::ConfinePointer {
+            surface: second.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.clone()),
+            lifetime: WEnum::Value(lifetime),
+        },
+    );
+    (lock, confined)
+}
+
+#[test]
+fn pointer_constraints_wait_for_their_own_surface_commit() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    let (first, id) = f.create_toplevel(&comp, Window::new(1));
+    let (second, _) = f.create_toplevel(&comp, Window::new(2));
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let (lock, confined) = constrain_two_surfaces(
+        &comp,
+        &first,
+        &second,
+        &region,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    lock.set_cursor_position_hint(8.0, 12.0);
+    first.set_input_region(Some(&region.obj));
+    first.commit();
+    f.run();
+    f.run();
+
+    // A scale change commits the viewport, but must not publish pending client state.
+    let replacement = comp.create_region();
+    replacement.add(4, 8, 24, 28);
+    lock.set_region(Some(&replacement.obj));
+    confined.set_region(Some(&replacement.obj));
+    first.set_input_region(Some(&replacement.obj));
+    replacement.add(1, 1, 10, 10);
+    replacement.destroy();
+    lock.set_cursor_position_hint(20.0, 30.0);
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    let old = Some(vec![(1, 2, 8, 10)]);
+    let new = Some(vec![(2, 4, 12, 14)]);
+    let locked = f.testwl.locked_pointer().unwrap();
+    assert_eq!(locked.region, old);
+    assert_eq!(locked.cursor_hint, Some(testwl::Vec2f { x: 4.0, y: 6.0 }));
+    assert_eq!(f.testwl.confined_region(), old.as_ref());
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, old);
+
+    first.commit();
+    f.run();
+    f.run();
+    let locked = f.testwl.locked_pointer().unwrap();
+    assert_eq!(locked.region, new);
+    assert_eq!(locked.cursor_hint, Some(testwl::Vec2f { x: 10.0, y: 15.0 }));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, new);
+    assert_eq!(f.testwl.confined_region(), old.as_ref());
+    second.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), new.as_ref());
+
+    lock.set_region(None);
+    confined.set_region(None);
+    first.set_input_region(None);
+    output.scale(1);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    let unscaled = Some(vec![(4, 8, 24, 28)]);
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, unscaled);
+    assert_eq!(f.testwl.confined_region(), unscaled.as_ref());
+    assert_eq!(
+        f.testwl.get_surface_data(id).unwrap().input_region,
+        unscaled
+    );
+    first.commit();
+    second.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+    assert_eq!(f.testwl.confined_region(), None);
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, None);
+}
+
+#[test]
+fn pointer_constraints_respect_lifetime_after_deactivation() {
+    use zwp_pointer_constraints_v1::Lifetime;
+    for lifetime in [Lifetime::Oneshot, Lifetime::Persistent] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        f.satellite.compositor_scaling = true;
+        let (_, output) = f.new_output(0, 0);
+        let (first, _) = f.create_toplevel(&comp, Window::new(1));
+        let (second, _) = f.create_toplevel(&comp, Window::new(2));
+        let region = comp.create_region();
+        region.add(2, 4, 16, 20);
+        let (lock, confined) = constrain_two_surfaces(&comp, &first, &second, &region, lifetime);
+        f.run();
+        f.run();
+        let locked = &f.testwl.locked_pointer().unwrap().object;
+        locked.locked();
+        locked.unlocked();
+        let confine = &f.testwl.confined_pointer().unwrap().object;
+        confine.confined();
+        confine.unconfined();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        assert_eq!(lock.data.events.lock().unwrap().len(), 2);
+        assert_eq!(confined.data.events.lock().unwrap().len(), 2);
+        output.scale(2);
+        output.done();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        let expected = if lifetime == Lifetime::Oneshot {
+            Some(vec![(2, 4, 16, 20)])
+        } else {
+            Some(vec![(1, 2, 8, 10)])
+        };
+        assert_eq!(f.testwl.locked_pointer().unwrap().region, expected);
+        assert_eq!(f.testwl.confined_region(), expected.as_ref());
+        lock.destroy();
+        confined.destroy();
+        f.run();
+        f.run();
+        assert!(f.testwl.locked_pointer().is_none());
+        assert!(f.testwl.confined_pointer().is_none());
+    }
+}
+
+#[test]
+fn pointer_constraints_do_not_follow_remapped_windows() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    let (first, _) = f.create_toplevel(&comp, Window::new(1));
+    let (second, _) = f.create_toplevel(&comp, Window::new(2));
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let (lock, confined) = constrain_two_surfaces(
+        &comp,
+        &first,
+        &second,
+        &region,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    lock.set_cursor_position_hint(8.0, 12.0);
+    confined.set_region(None);
+    first.set_input_region(Some(&region.obj));
+    f.run();
+    f.run();
+    for (win, surface, scale) in [(Window::new(1), first, 2), (Window::new(2), second, 1)] {
+        f.satellite.unmap_window(win);
+        surface.destroy();
+        f.run();
+        let (buffer, next) = comp.create_surface();
+        f.map_window(&comp, win, &next.obj, &buffer);
+        f.run();
+        let id = f.check_new_surface();
+        assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, None);
+        output.scale(scale);
+        output.done();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        assert_eq!(f.testwl.locked_pointer().unwrap().cursor_hint, None);
+        assert_eq!(
+            f.testwl.locked_pointer().unwrap().region,
+            Some(vec![(2, 4, 16, 20)])
+        );
+        // The second constraint survives the first remap, then stops tracking scale.
+        assert_eq!(f.testwl.confined_region(), Some(&vec![(1, 2, 8, 10)]));
+    }
+    lock.destroy();
+    confined.destroy();
+    f.run();
+}
+
+#[test]
+fn input_region_replacement_under_compositor_scaling() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    let surface_entity = f.satellite.windows[&win];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    let region = comp.create_region();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 40,
+            y: 80,
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, Some(vec![(20, 40, 200, 100)]));
+
+    let region2 = comp.create_region();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 10,
+            y: 20,
+            width: 50,
+            height: 60,
+        })
+        .unwrap();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 100,
+            y: 120,
+            width: 80,
+            height: 40,
+        })
+        .unwrap();
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region2.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(
+        surface_data.input_region,
+        Some(vec![(5, 10, 25, 30), (50, 60, 40, 20)])
+    );
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, None);
+}
+
+#[test]
+fn surface_destroy_with_active_input_region() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    for i in 1..=5 {
+        let region = comp.create_region();
+        region
+            .send_request(Req::<WlRegion>::Add {
+                x: i * 10,
+                y: i * 10,
+                width: 100,
+                height: 100,
+            })
+            .unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion {
+                region: Some(region.obj),
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        f.run();
+    }
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.input_region, Some(vec![(50, 50, 100, 100)]));
+
+    f.satellite.unmap_window(win);
+    f.satellite.destroy_window(win);
+    surface.obj.destroy();
+    f.run();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(id).is_none());
+}
+
+#[test]
+fn legacy_scale_updates_the_input_mask_without_a_pointer_constraint() {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+    let comp = f.compositor();
+    let (_, output) = f.new_output(0, 0);
+    let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+    f.testwl.move_surface_to_output(id, &output);
+    let region = comp.create_region();
+    region.add(20, 40, 100, 80);
+    surface.set_input_region(Some(&region.obj));
+    surface.commit();
+    f.run();
+    f.run();
+    let host = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(host.input_region, Some(vec![(20, 40, 100, 80)]));
+    host.fractional.as_ref().unwrap().preferred_scale(240);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.get_surface_data(id).unwrap().input_region,
+        Some(vec![(10, 20, 50, 40)])
+    );
 }

@@ -1973,6 +1973,9 @@ impl Event for zwp_relative_pointer_v1::Event {
 
 impl Event for zwp_locked_pointer_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        if matches!(self, Self::Unlocked) {
+            dispatch::deactivate_constraint(&mut state.world, target);
+        }
         let server = state.world.get::<&LockedPointerServer>(target).unwrap();
         simple_event_shunt! {
             server, self => [
@@ -1985,6 +1988,9 @@ impl Event for zwp_locked_pointer_v1::Event {
 
 impl Event for zwp_confined_pointer_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        if matches!(self, Self::Unconfined) {
+            dispatch::deactivate_constraint(&mut state.world, target);
+        }
         let server = state.world.get::<&ConfinedPointerServer>(target).unwrap();
         simple_event_shunt! {
             server, self => [
