@@ -465,12 +465,18 @@ impl SurfaceEvents {
 
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
-                    toplevel.maximized =
-                        states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
+                    let Some(mut window_data) = data.get::<&mut WindowData>() else {
+                        return;
+                    };
+                    let attrs = &mut window_data.attrs;
+                    let first = !toplevel.xdg.configured;
+                    let (states, _) = states.as_chunks::<4>();
+                    let has_state = |state: xdg_toplevel::State| {
+                        states.contains(&u32::from(state).to_ne_bytes())
+                    };
                     let prev_fs = toplevel.fullscreen;
-                    toplevel.fullscreen =
-                        states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
-                    if toplevel.fullscreen != prev_fs {
+                    toplevel.fullscreen = has_state(xdg_toplevel::State::Fullscreen);
+                    if toplevel.fullscreen != prev_fs || (first && attrs.fullscreen) {
                         state.connection.set_fullscreen(
                             *data.get::<&x::Window>().unwrap(),
                             toplevel.fullscreen,
@@ -479,6 +485,17 @@ impl SurfaceEvents {
                             decorations.handle_fullscreen(toplevel.fullscreen);
                         }
                     }
+
+                    attrs.fullscreen = toplevel.fullscreen;
+
+                    let prev_max = toplevel.maximized;
+                    toplevel.maximized = has_state(xdg_toplevel::State::Maximized);
+                    if toplevel.maximized != prev_max || (first && attrs.maximized) {
+                        state
+                            .connection
+                            .set_maximized(*data.get::<&x::Window>().unwrap(), toplevel.maximized);
+                    }
+                    attrs.maximized = toplevel.maximized;
                 };
 
                 role.xdg_mut().unwrap().pending = Some(PendingSurfaceState {

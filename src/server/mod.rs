@@ -115,6 +115,7 @@ struct WindowAttributes {
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
     fullscreen: bool,
+    maximized: bool,
 }
 
 impl WindowAttributes {
@@ -501,6 +502,9 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
     }
     fn set_fullscreen(&mut self, _: x::Window, _: bool) {
         debug!("could not toggle fullscreen without XWayland initialized");
+    }
+    fn set_maximized(&mut self, _: x::Window, _: bool) {
+        debug!("could not toggle maximized without XWayland initialized");
     }
     fn set_window_dims(&mut self, _: x::Window, _: crate::server::PendingSurfaceState) -> bool {
         debug!("could not set window dimensions without XWayland initialized");
@@ -1367,6 +1371,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
     }
 
+    pub(crate) fn set_win_maximized(&mut self, window: x::Window, maximized: bool) {
+        if let Some(id) = self.windows.get(&window).copied()
+            && let Ok(mut win) = self.world.get::<&mut WindowData>(id)
+        {
+            win.attrs.maximized = maximized;
+        }
+    }
+
+    pub(crate) fn set_win_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
+        if let Some(id) = self.windows.get(&window).copied()
+            && let Ok(mut win) = self.world.get::<&mut WindowData>(id)
+        {
+            win.attrs.fullscreen = fullscreen;
+        }
+    }
+
     pub(crate) fn set_window_serial(&mut self, window: x::Window, serial: [u32; 2]) {
         let Some(id) = self.windows.get(&window).copied() else {
             warn!("Tried to set serial for unknown window {window:?}");
@@ -1496,6 +1516,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 self.last_hovered.take();
             }
             win.mapped = false;
+            // A withdrawn XID can be reused with a different or absent _NET_WM_STATE.
+            win.attrs.maximized = false;
+            win.attrs.fullscreen = false;
         }
 
         if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
@@ -1520,27 +1543,58 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
+        let Some(mut win) = data.get::<&mut WindowData>() else {
+            return;
+        };
+        // A second toggle can arrive before the compositor acknowledges the first.
+        let fullscreen = state.apply(win.attrs.fullscreen);
+        if fullscreen == win.attrs.fullscreen {
+            return;
+        }
+        win.attrs.fullscreen = fullscreen;
         let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role fullscreen: {window:?}");
             return;
         };
-
         let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
+            return;
+        };
+        if win.attrs.fullscreen {
+            toplevel.toplevel.set_fullscreen(None);
+        } else {
+            toplevel.toplevel.unset_fullscreen();
+        }
+    }
+
+    pub(crate) fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
+        let Some(data) = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.entity(id).ok())
+        else {
+            warn!("Tried to set unknown window {window:?} maximized");
             return;
         };
 
-        use crate::xstate::SetState;
-        match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
-                } else {
-                    toplevel.toplevel.set_fullscreen(None)
-                }
-            }
+        let Some(mut win) = data.get::<&mut WindowData>() else {
+            return;
+        };
+        // A second toggle can arrive before the compositor acknowledges the first.
+        let maximized = state.apply(win.attrs.maximized);
+        if maximized == win.attrs.maximized {
+            return;
+        }
+        win.attrs.maximized = maximized;
+        let Some(role) = data.get::<&SurfaceRole>() else {
+            return;
+        };
+        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
+            return;
+        };
+        if win.attrs.maximized {
+            toplevel.toplevel.set_maximized();
+        } else {
+            toplevel.toplevel.unset_maximized();
         }
     }
 
@@ -1725,7 +1779,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
         let xdg_surface;
         let mut popup_for = None;
-        let mut fullscreen = false;
+        let fullscreen;
+        let maximized;
         let splash;
 
         {
@@ -1736,7 +1791,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
             xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
 
-            let window_data = data.get::<&WindowData>().unwrap();
+            let mut window_data = data.get::<&mut WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
                 popup_for = self.last_hovered.or(self.last_focused_toplevel);
                 if popup_for.is_none() {
@@ -1749,16 +1804,20 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             splash = window_data.attrs.role == WindowRole::Splash;
 
             let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
-            for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
-                if dimensions.width == width as i32 && dimensions.height == height as i32 {
-                    fullscreen = true;
-                    popup_for = None;
-                    break;
-                }
-            }
-            if window_data.attrs.fullscreen {
-                fullscreen = true;
+            maximized = window_data.attrs.maximized;
+            // A maximized window may already cover the entire output.
+            fullscreen = window_data.attrs.fullscreen
+                || (!maximized
+                    && self
+                        .world
+                        .query::<&OutputDimensions>()
+                        .iter()
+                        .any(|(_, dimensions)| {
+                            dimensions.width == width as i32 && dimensions.height == height as i32
+                        }));
+            if fullscreen {
                 popup_for = None;
+                window_data.attrs.fullscreen = true;
             }
         }
 
@@ -1766,7 +1825,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let data = self.create_popup(entity, xdg_surface, parent);
             (SurfaceRole::Popup(Some(data)), false)
         } else {
-            let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
+            let data = self.create_toplevel(entity, xdg_surface, fullscreen, maximized, splash);
             (SurfaceRole::Toplevel(Some(data)), true)
         };
 
@@ -1795,11 +1854,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         entity: Entity,
         xdg: XdgSurface,
         fullscreen: bool,
+        maximized: bool,
         splash: bool,
     ) -> ToplevelData {
         let window = self.world.get::<&WindowData>(entity).unwrap();
         debug!(
-            "creating toplevel for {:?} fullscreen: {fullscreen:?}",
+            "creating toplevel for {:?} fullscreen: {fullscreen:?} maximized: {maximized:?}",
             *self.world.get::<&x::Window>(entity).unwrap()
         );
 
@@ -1828,6 +1888,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel.set_title(title.name().to_string());
         }
 
+        if maximized {
+            toplevel.set_maximized();
+        }
         if fullscreen {
             toplevel.set_fullscreen(None);
         }

@@ -422,7 +422,7 @@ impl State {
         toplevel.states = states.clone();
         let states: Vec<u8> = states
             .into_iter()
-            .map(|state| u32::from(state) as u8)
+            .flat_map(|state| u32::from(state).to_ne_bytes())
             .collect();
         toplevel.toplevel.configure(width, height, states);
         toplevel.xdg.configure(last_serial);

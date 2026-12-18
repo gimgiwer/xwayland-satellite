@@ -65,6 +65,36 @@ macro_rules! unwrap_or_skip_bad_window_ret {
     };
 }
 
+// Missing properties can be created. Partial or malformed values must survive a state update.
+fn get_net_wm_state(
+    connection: &xcb::Connection,
+    window: x::Window,
+    property: x::Atom,
+) -> XResult<Option<Vec<x::Atom>>> {
+    let cookie = connection.send_request(&x::GetProperty {
+        delete: false,
+        window,
+        property,
+        r#type: x::ATOM_ATOM,
+        long_offset: 0,
+        long_length: 1024,
+    });
+    let reply = connection.wait_for_reply(cookie)?;
+    if reply.r#type() == x::ATOM_NONE {
+        return Ok(Some(Vec::new()));
+    }
+    if reply.r#type() != x::ATOM_ATOM || reply.format() != 32 || reply.bytes_after() != 0 {
+        warn!(
+            "Ignoring malformed or incomplete _NET_WM_STATE for {window:?} (type={:?}, format={}, bytes_after={})",
+            reply.r#type(),
+            reply.format(),
+            reply.bytes_after()
+        );
+        return Ok(None);
+    }
+    Ok(Some(reply.value::<x::Atom>().to_vec()))
+}
+
 #[derive(Debug)]
 pub enum WmName {
     WmName(String),
@@ -272,6 +302,8 @@ impl XState {
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
+                self.atoms.wm_maximized_vert,
+                self.atoms.wm_maximized_horz,
                 self.atoms.moveresize,
             ],
         );
@@ -548,13 +580,14 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
-                for prop in [prop1, prop2] {
-                    match prop {
-                        x if x == self.atoms.wm_fullscreen => {
-                            server_state.set_fullscreen(e.window(), action);
-                        }
-                        _ => {}
-                    }
+                let is_maximized = |atom: x::Atom| {
+                    atom == self.atoms.wm_maximized_vert || atom == self.atoms.wm_maximized_horz
+                };
+                if is_maximized(prop1) || is_maximized(prop2) {
+                    server_state.set_maximized(e.window(), action);
+                }
+                if prop1 == self.atoms.wm_fullscreen || prop2 == self.atoms.wm_fullscreen {
+                    server_state.set_fullscreen(e.window(), action);
                 }
             }
             x if x == self.atoms.active_win => {
@@ -649,6 +682,17 @@ impl XState {
         let wm_hints = self.get_wm_hints(window)?;
         if let Some(hints) = wm_hints {
             server_state.set_win_hints(window, hints);
+        }
+
+        if let Some(states) = get_net_wm_state(&self.connection, window, self.atoms.net_wm_state)? {
+            if states.contains(&self.atoms.wm_maximized_vert)
+                || states.contains(&self.atoms.wm_maximized_horz)
+            {
+                server_state.set_win_maximized(window, true);
+            }
+            if states.contains(&self.atoms.wm_fullscreen) {
+                server_state.set_win_fullscreen(window, true);
+            }
         }
 
         let transient_for = self.get_transient_for(window)?;
@@ -915,6 +959,8 @@ impl XState {
                     server_state.set_win_decorations(window, decorations);
                 }
             }
+            // On mapped windows the WM owns this property. Requests arrive as client messages.
+            x if x == self.atoms.net_wm_state => {}
             x if x == self.atoms.net_wm_user_time => {
                 trace!("changed property _NET_WM_USER_TIME for {window:?}");
             }
@@ -949,6 +995,8 @@ xcb::atoms_struct! {
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+        wm_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        wm_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
@@ -1300,6 +1348,16 @@ pub enum SetState {
     Toggle,
 }
 
+impl SetState {
+    pub(crate) fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Remove => false,
+            Self::Add => true,
+            Self::Toggle => !current,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, num_enum::TryFromPrimitive)]
 #[repr(u32)]
 pub enum WmState {
@@ -1419,6 +1477,41 @@ impl RealConnection {
         self.connection.get_setup().roots().next().unwrap().root()
     }
 
+    fn update_net_wm_state(&mut self, window: x::Window, add: &[x::Atom], remove: &[x::Atom]) {
+        let mut states = match get_net_wm_state(&self.connection, window, self.atoms.net_wm_state) {
+            Ok(Some(states)) => states,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("Failed to read _NET_WM_STATE on {window:?} ({e:?})");
+                return;
+            }
+        };
+        let old_len = states.len();
+        states.retain(|atom| !remove.contains(atom));
+        let mut changed = states.len() != old_len;
+        for atom in add {
+            if !states.contains(atom) {
+                states.push(*atom);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                data: &states,
+            })
+        {
+            warn!("Failed to update _NET_WM_STATE on {window:?} ({e})");
+        }
+    }
+
     fn is_override_redirect(&self, window: x::Window) -> bool {
         self.connection
             .wait_for_reply(
@@ -1454,23 +1547,19 @@ impl XConnection for RealConnection {
     }
 
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
+        if fullscreen {
+            self.update_net_wm_state(window, &[self.atoms.wm_fullscreen], &[]);
         } else {
-            &[]
-        };
+            self.update_net_wm_state(window, &[], &[self.atoms.wm_fullscreen]);
+        }
+    }
 
-        if let Err(e) = self
-            .connection
-            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
-                mode: x::PropMode::Replace,
-                window,
-                property: self.atoms.net_wm_state,
-                r#type: x::ATOM_ATOM,
-                data,
-            })
-        {
-            warn!("Failed to set fullscreen state on {window:?} ({e})");
+    fn set_maximized(&mut self, window: x::Window, maximized: bool) {
+        let max_atoms = [self.atoms.wm_maximized_vert, self.atoms.wm_maximized_horz];
+        if maximized {
+            self.update_net_wm_state(window, &max_atoms, &[]);
+        } else {
+            self.update_net_wm_state(window, &[], &max_atoms);
         }
     }
 

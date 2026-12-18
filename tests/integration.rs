@@ -382,6 +382,9 @@ xcb::atoms_struct! {
         net_active_window => b"_NET_ACTIVE_WINDOW",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
+        fullscreen => b"_NET_WM_STATE_FULLSCREEN",
+        maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT",
+        maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
         transient_for => b"WM_TRANSIENT_FOR",
         clipboard => b"CLIPBOARD",
@@ -732,6 +735,17 @@ impl Connection {
             event: request,
         })
         .unwrap();
+    }
+
+    fn net_wm_state(&self, window: x::Window) -> x::GetPropertyReply {
+        self.get_reply(&x::GetProperty {
+            delete: false,
+            window,
+            property: self.atoms.net_wm_state,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 4096,
+        })
     }
 
     fn get_xsettings(&self) -> Settings {
@@ -1296,6 +1310,103 @@ fn override_redirect_unmap_releases_property_events() {
         long_length: 2,
     });
     assert_eq!(state.r#type(), x::ATOM_NONE);
+}
+
+#[test]
+fn net_wm_state_preserves_unrelated_atoms_and_applies_paired_toggles_once() {
+    let mut f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    let a = &conn.atoms;
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        a.net_wm_state,
+        &[
+            a.skip_taskbar,
+            a.maximized_vert,
+            a.maximized_horz,
+            a.fullscreen,
+        ],
+    );
+    conn.map_window(window);
+    f.wait_and_dispatch();
+    let id = f.testwl.last_created_surface_id().unwrap();
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(states.contains(&xdg_toplevel::State::Maximized));
+
+    let change = |action, first: x::Atom, second: x::Atom| {
+        conn.send_client_message(&x::ClientMessageEvent::new(
+            window,
+            a.net_wm_state,
+            x::ClientMessageData::Data32([action, first.resource_id(), second.resource_id(), 1, 0]),
+        ));
+    };
+    change(0, a.fullscreen, x::ATOM_NONE);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar, a.maximized_vert, a.maximized_horz]
+    );
+    change(2, a.maximized_horz, a.maximized_vert);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar]
+    );
+    // xdg-shell has one maximization state for both axes.
+    change(1, a.maximized_horz, x::ATOM_NONE);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar, a.maximized_vert, a.maximized_horz]
+    );
+}
+
+#[test]
+fn net_wm_state_keeps_malformed_properties_intact() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.net_wm_state,
+        b"wrong format",
+    );
+    let id = f.map_as_toplevel(&mut conn, window);
+    for (ty, state) in [
+        (x::ATOM_ATOM, xdg_toplevel::State::Maximized),
+        (x::ATOM_STRING, xdg_toplevel::State::Fullscreen),
+    ] {
+        conn.set_property(window, ty, conn.atoms.net_wm_state, b"wrong format");
+        f.testwl.configure_toplevel(id, 120, 90, vec![state]);
+        f.wait_and_dispatch();
+        let reply = conn.net_wm_state(window);
+        assert_eq!(reply.r#type(), ty);
+        assert_eq!(reply.value::<u8>(), b"wrong format");
+    }
+}
+
+#[test]
+fn net_wm_state_never_replaces_a_partial_read() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    let id = f.map_as_toplevel(&mut conn, window);
+    let mut states = vec![conn.atoms.skip_taskbar; 1024];
+    states.push(conn.atoms.fullscreen);
+    conn.set_property(window, x::ATOM_ATOM, conn.atoms.net_wm_state, &states);
+    f.testwl
+        .configure_toplevel(id, 120, 90, vec![xdg_toplevel::State::Maximized]);
+    f.wait_and_dispatch();
+    let reply = conn.net_wm_state(window);
+    assert_eq!(
+        reply.value::<x::Atom>().last(),
+        Some(&conn.atoms.fullscreen)
+    );
+    assert_eq!(reply.value::<x::Atom>(), states);
 }
 
 #[test]
