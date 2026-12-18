@@ -16,7 +16,10 @@ use wayland_protocols::{
             wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
             wp_fractional_scale_v1::{self, WpFractionalScaleV1},
         },
-        linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        linux_dmabuf::zv1::server::{
+zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
+zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+},
         pointer_constraints::zv1::server::{
             zwp_confined_pointer_v1::{self, ZwpConfinedPointerV1},
             zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
@@ -569,7 +572,9 @@ impl Server {
         let decorations_global = dh.create_global::<State, ZxdgDecorationManagerV1, _>(1, ());
         dh.create_global::<State, WpViewporter, _>(1, ());
         dh.create_global::<State, ZwpPointerConstraintsV1, _>(1, ());
-        global_noop!(ZwpLinuxDmabufV1);
+        if noops {
+            dh.create_global::<State, ZwpLinuxDmabufV1, _>(2, ());
+        }
         global_noop!(ZwpRelativePointerManagerV1);
         global_noop!(WpLinuxDrmSyncobjManagerV1);
 
@@ -1096,6 +1101,10 @@ impl Server {
             .remove_global::<State>(self.decorations_global.clone());
     }
 
+    pub fn buffer_count(&self) -> usize {
+        self.state.buffers.len()
+    }
+
     #[track_caller]
     pub fn get_buffer_dimensions(&self, buffer: &WlBuffer) -> Vec2 {
         *self
@@ -1112,6 +1121,7 @@ pub struct PasteData {
     pub data: Vec<u8>,
 }
 
+simple_global_dispatch!(ZwpLinuxDmabufV1);
 simple_global_dispatch!(WlShm);
 simple_global_dispatch!(WlCompositor);
 simple_global_dispatch!(WlSubcompositor);
@@ -2069,6 +2079,94 @@ impl Dispatch<WlShmPool, ()> for State {
             Resize { .. } => {}
             Destroy => {}
             other => todo!("unhandled request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZwpLinuxDmabufV1,
+        request: zwp_linux_dmabuf_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                init.init(params_id, OnceLock::<u32>::new());
+            }
+            zwp_linux_dmabuf_v1::Request::Destroy => {}
+            other => panic!("unexpected dmabuf request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, OnceLock<u32>> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        params: &ZwpLinuxBufferParamsV1,
+        request: params::Request,
+        stride: &OnceLock<u32>,
+        dh: &DisplayHandle,
+        init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            params::Request::Add {
+                plane_idx,
+                offset,
+                stride: bytes,
+                modifier_hi,
+                modifier_lo,
+                ..
+            } => {
+                assert_eq!((plane_idx, offset, modifier_hi, modifier_lo), (0, 0, 0, 0));
+                stride.set(bytes).unwrap();
+            }
+            params::Request::Create {
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                assert_eq!(stride.get().copied(), Some(width as u32 * 4));
+                assert_eq!(flags, WEnum::Value(params::Flags::YInvert));
+                // The fixture only accepts linear XRGB8888 buffers.
+                if format != u32::from_le_bytes(*b"XR24") {
+                    params.failed();
+                    return;
+                }
+                let buffer = client
+                    .create_resource::<WlBuffer, _, State>(dh, 1, ())
+                    .unwrap();
+                state.buffers.insert(
+                    buffer.clone(),
+                    Vec2 {
+                        x: width,
+                        y: height,
+                    },
+                );
+                params.created(&buffer);
+            }
+            params::Request::CreateImmed {
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
+                let buffer = init.init(buffer_id, ());
+                state.buffers.insert(
+                    buffer,
+                    Vec2 {
+                        x: width,
+                        y: height,
+                    },
+                );
+            }
+            params::Request::Destroy => {}
+            other => panic!("unexpected buffer parameters request {other:?}"),
         }
     }
 }

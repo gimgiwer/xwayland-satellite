@@ -1951,6 +1951,39 @@ impl Event for wl_drm::client::wl_drm::Event {
     }
 }
 
+impl Event for c_dmabuf::zwp_linux_buffer_params_v1::Event {
+    fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let params = state
+            .world
+            .query_one_mut::<&mut DmabufParams>(target)
+            .unwrap();
+        params.pending = false;
+        if !params.server.is_alive() {
+            if let Self::Created { buffer } = self {
+                buffer.destroy();
+            }
+            params.client.destroy();
+            let _ = state.world.despawn(target);
+            return;
+        }
+        let server = params.server.clone();
+        match self {
+            Self::Created { buffer } => {
+                let Some((id, resource)) = from_client::<WlBuffer, _, _>(&buffer, &mut state.inner)
+                else {
+                    buffer.destroy();
+                    server.failed();
+                    return;
+                };
+                server.created(&resource);
+                state.world.spawn_at(id, (buffer, resource));
+            }
+            Self::Failed => server.failed(),
+            other => warn!("unhandled dmabuf params event: {other:?}"),
+        }
+    }
+}
+
 impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
         let server = state
@@ -2021,22 +2054,33 @@ impl Event for zwp_confined_pointer_v1::Event {
 
 impl Event for zwp_tablet_seat_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
         match self {
             Self::TabletAdded { id } => {
-                let (e, tab) = from_client::<TabletServer, _, _>(&id, state);
+                let Some((e, tab)) = from_client::<TabletServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.tablet_added(&tab);
                 drop(seat);
                 state.world.spawn_at(e, (tab, id));
             }
             Self::ToolAdded { id } => {
-                let (e, tool) = from_client::<TabletToolServer, _, _>(&id, state);
+                let Some((e, tool)) = from_client::<TabletToolServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.tool_added(&tool);
                 drop(seat);
                 state.world.spawn_at(e, (tool, id));
             }
             Self::PadAdded { id } => {
-                let (e, pad) = from_client::<TabletPadServer, _, _>(&id, state);
+                let Some((e, pad)) = from_client::<TabletPadServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.pad_added(&pad);
                 drop(seat);
                 state.world.spawn_at(e, (pad, id));
@@ -2063,11 +2107,15 @@ impl Event for zwp_tablet_v2::Event {
 
 impl Event for zwp_tablet_pad_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let pad = state.world.get::<&TabletPadServer>(target).unwrap();
         let s_surf;
         match self {
             Self::Group { pad_group } => {
-                let (e, s_group) = from_client::<TabletPadGroupServer, _, _>(&pad_group, state);
+                let Some((e, s_group)) =
+                    from_client::<TabletPadGroupServer, _, _>(&pad_group, &mut state.inner)
+                else {
+                    return;
+                };
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
                 pad.group(&s_group);
                 drop(pad);
                 state.world.spawn_at(e, (pad_group, s_group));
@@ -2093,10 +2141,13 @@ impl Event for zwp_tablet_pad_v2::Event {
                 else {
                     return;
                 };
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
                 pad.enter(serial, &s_tablet, &surface);
             }
-            _ => simple_event_shunt! {
-                pad, self => [
+            _ => {
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
+                simple_event_shunt! {
+                    pad, self => [
                     Path { path },
                     Buttons { buttons },
                     Done,
@@ -2113,8 +2164,9 @@ impl Event for zwp_tablet_pad_v2::Event {
                         }
                     },
                     Removed
-                ]
-            },
+                    ]
+                }
+            }
         }
     }
 }
@@ -2222,42 +2274,73 @@ fn from_client<
     S: X11Selection + 'static,
 >(
     client: &Client,
-    state: &InnerServerState<S>,
-) -> (Entity, Server)
+    state: &mut InnerServerState<S>,
+) -> Option<(Entity, Server)>
 where
     Client::Event: Send + Into<ObjectEvent>,
     InnerServerState<S>: wayland_server::Dispatch<Server, Entity>,
 {
+    let Some(obj_key) = client.data::<LateInitObjectKey<Client>>() else {
+        warn!("could not initialize Wayland resource without client data");
+        return None;
+    };
     let entity = state.world.reserve_entity();
-    let server = state
+    let server = match state
         .client
         .create_resource::<_, _, InnerServerState<S>>(&state.dh, 1, entity)
-        .unwrap();
-    let obj_key: &LateInitObjectKey<Client> = client.data().unwrap();
+    {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = state.world.despawn(entity);
+            warn!("could not create resource for a closed Wayland client: {error}");
+            return None;
+        }
+    };
     obj_key.init(entity);
-    (entity, server)
+    Some((entity, server))
 }
 
 impl Event for zwp_tablet_pad_group_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
         match self {
-            Self::Buttons { buttons } => group.buttons(buttons),
+            Self::Buttons { buttons } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.buttons(buttons)
+            }
             Self::Ring { ring } => {
-                let (e, s_ring) = from_client::<TabletPadRingServer, _, _>(&ring, state);
+                let Some((e, s_ring)) =
+                    from_client::<TabletPadRingServer, _, _>(&ring, &mut state.inner)
+                else {
+                    return;
+                };
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
                 group.ring(&s_ring);
                 drop(group);
                 state.world.spawn_at(e, (s_ring, ring));
             }
             Self::Strip { strip } => {
-                let (e, s_strip) = from_client::<TabletPadStripServer, _, _>(&strip, state);
+                let Some((e, s_strip)) =
+                    from_client::<TabletPadStripServer, _, _>(&strip, &mut state.inner)
+                else {
+                    return;
+                };
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
                 group.strip(&s_strip);
                 drop(group);
                 state.world.spawn_at(e, (s_strip, strip));
             }
-            Self::Modes { modes } => group.modes(modes),
-            Self::ModeSwitch { time, serial, mode } => group.mode_switch(time, serial, mode),
-            Self::Done => group.done(),
+            Self::Modes { modes } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.modes(modes)
+            }
+            Self::ModeSwitch { time, serial, mode } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.mode_switch(time, serial, mode)
+            }
+            Self::Done => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.done()
+            }
             _ => log::warn!(
                 "unhandled {} event: {self:?}",
                 std::any::type_name::<Self>()
