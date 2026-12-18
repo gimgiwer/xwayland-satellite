@@ -31,7 +31,10 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_m
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use wayland_protocols::{
     wp::{
-        linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
+            zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        },
         pointer_constraints::zv1::client::{
             zwp_locked_pointer_v1::ZwpLockedPointerV1,
             zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
@@ -110,6 +113,7 @@ with_optional! {
 struct Compositor {
     compositor: TestObject<WlCompositor>,
     shm: TestObject<WlShm>,
+    dmabuf: TestObject<ZwpLinuxDmabufV1>,
     shell: TestObject<XwaylandShellV1>,
     seat: TestObject<WlSeat>,
     tablet_man: TestObject<ZwpTabletManagerV2>,
@@ -457,6 +461,7 @@ impl<C: XConnection> TestFixture<C> {
 
                 match interface {
                     x if x == WlCompositor::interface().name => bind!(compositor),
+                    x if x == ZwpLinuxDmabufV1::interface().name => bind!(dmabuf),
                     x if x == WlShm::interface().name => bind!(shm),
                     x if x == XwaylandShellV1::interface().name => bind!(shell),
                     x if x == WlSeat::interface().name => bind!(seat),
@@ -1025,6 +1030,9 @@ where
         }
 
         let new_data = match (msg.sender_id.interface().name, msg.opcode) {
+            (x, params::EVT_CREATED_OPCODE) if x == ZwpLinuxBufferParamsV1::interface().name => {
+                Some(obj_data::<WlBuffer>())
+            }
             (x, opcode) if x == ZwpTabletSeatV2::interface().name => match opcode {
                 EVT_TABLET_ADDED_OPCODE => Some(obj_data::<ZwpTabletV2>()),
                 EVT_TOOL_ADDED_OPCODE => Some(obj_data::<ZwpTabletToolV2>()),
@@ -1075,6 +1083,101 @@ where
 
 type Req<'a, T> = <T as Proxy>::Request<'a>;
 type Ev<T> = <T as Proxy>::Event;
+
+fn buffer_params(comp: &Compositor) -> TestObject<ZwpLinuxBufferParamsV1> {
+    use std::os::fd::AsFd;
+    let params = TestObject::<ZwpLinuxBufferParamsV1>::from_request(
+        &comp.dmabuf.obj,
+        Req::<ZwpLinuxDmabufV1>::CreateParams {},
+    );
+    // The test compositor checks the plane layout without importing it on a GPU.
+    let fd = std::fs::File::open("/dev/zero").unwrap();
+    params.add(fd.as_fd(), 0, 0, 128, 0, 0);
+    params
+}
+
+#[test]
+fn dmabuf_creation_forwards_buffer_and_release() {
+    for immediate in [false, true] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+        let params = buffer_params(&comp);
+        let format = u32::from_le_bytes(*b"XR24");
+        let flags = params::Flags::YInvert;
+        let buffer = if immediate {
+            TestObject::<WlBuffer>::from_request(
+                &params.obj,
+                params::Request::CreateImmed {
+                    width: 32,
+                    height: 16,
+                    format,
+                    flags: WEnum::Value(flags),
+                },
+            )
+            .obj
+        } else {
+            params.create(32, 16, format, flags);
+            f.wait_for_event(&params.data, |event| {
+                matches!(event, params::Event::Created { .. })
+            });
+            let Some(params::Event::Created { buffer }) = params.data.events.lock().unwrap().pop()
+            else {
+                unreachable!()
+            };
+            buffer
+        };
+        params.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        f.run();
+        f.run();
+        let host = f
+            .testwl
+            .get_surface_data(id)
+            .unwrap()
+            .buffer
+            .clone()
+            .unwrap();
+        assert_eq!(
+            f.testwl.get_buffer_dimensions(&host),
+            testwl::Vec2 { x: 32, y: 16 }
+        );
+        host.release();
+        f.testwl.dispatch();
+        f.wait_for_event(&f.object_data(&buffer), |event| {
+            matches!(event, Ev::<WlBuffer>::Release)
+        });
+        buffer.destroy();
+        f.run();
+        f.run();
+        assert!(!host.is_alive());
+    }
+}
+
+#[test]
+fn dmabuf_import_failure_reaches_the_requesting_client() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let params = buffer_params(&comp);
+    params.create(32, 16, u32::from_le_bytes(*b"AR24"), params::Flags::YInvert);
+    f.wait_for_event(&params.data, |event| matches!(event, params::Event::Failed));
+    assert_eq!(f.testwl.buffer_count(), 0);
+    params.destroy();
+    f.run();
+}
+
+#[test]
+fn dmabuf_destroy_before_reply_releases_the_host_buffer() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let params = buffer_params(&comp);
+    params.create(32, 16, u32::from_le_bytes(*b"XR24"), params::Flags::YInvert);
+    params.destroy();
+    f.run();
+    assert_eq!(f.testwl.buffer_count(), 1);
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.buffer_count(), 0);
+    assert!(params.data.events.lock().unwrap().is_empty());
+}
 
 // Matches Xwayland flow.
 #[test]

@@ -1444,6 +1444,39 @@ impl Event for wl_drm::client::wl_drm::Event {
     }
 }
 
+impl Event for c_dmabuf::zwp_linux_buffer_params_v1::Event {
+    fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let params = state
+            .world
+            .query_one_mut::<&mut DmabufParams>(target)
+            .unwrap();
+        params.pending = false;
+        if !params.server.is_alive() {
+            if let Self::Created { buffer } = self {
+                buffer.destroy();
+            }
+            params.client.destroy();
+            let _ = state.world.despawn(target);
+            return;
+        }
+        let server = params.server.clone();
+        match self {
+            Self::Created { buffer } => {
+                let Some((id, resource)) = from_client::<WlBuffer, _, _>(&buffer, &mut state.inner)
+                else {
+                    buffer.destroy();
+                    server.failed();
+                    return;
+                };
+                server.created(&resource);
+                state.world.spawn_at(id, (buffer, resource));
+            }
+            Self::Failed => server.failed(),
+            other => warn!("unhandled dmabuf params event: {other:?}"),
+        }
+    }
+}
+
 impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
         let server = state
@@ -1719,7 +1752,7 @@ where
     InnerServerState<S>: wayland_server::Dispatch<Server, Entity>,
 {
     let Some(obj_key) = client.data::<LateInitObjectKey<Client>>() else {
-        warn!("could not initialize tablet resource without client data");
+        warn!("could not initialize Wayland resource without client data");
         return None;
     };
     let entity = state.world.reserve_entity();
@@ -1730,7 +1763,7 @@ where
         Ok(server) => server,
         Err(error) => {
             let _ = state.world.despawn(entity);
-            warn!("could not create tablet resource for a closed Wayland client: {error}");
+            warn!("could not create resource for a closed Wayland client: {error}");
             return None;
         }
     };

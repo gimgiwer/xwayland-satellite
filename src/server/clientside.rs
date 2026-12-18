@@ -35,7 +35,7 @@ use wayland_protocols::{
             wp_fractional_scale_v1::WpFractionalScaleV1,
         },
         linux_dmabuf::zv1::client::{
-            self as dmabuf,
+            zwp_linux_buffer_params_v1::{EVT_CREATED_OPCODE, ZwpLinuxBufferParamsV1},
             zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1 as DmabufFeedback,
             zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         },
@@ -179,7 +179,6 @@ delegate_noop!(MyWorld: WlRegion);
 delegate_noop!(MyWorld: ignore WlShm);
 delegate_noop!(MyWorld: ignore ZwpLinuxDmabufV1);
 delegate_noop!(MyWorld: ZwpRelativePointerManagerV1);
-delegate_noop!(MyWorld: ignore dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(MyWorld: XdgPositioner);
 delegate_noop!(MyWorld: WlShmPool);
 delegate_noop!(MyWorld: WpViewporter);
@@ -358,6 +357,23 @@ impl<P: Proxy> std::ops::Deref for LateInitObjectKey<P> {
     }
 }
 
+impl Dispatch<ZwpLinuxBufferParamsV1, Entity> for MyWorld {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        event: Event<ZwpLinuxBufferParamsV1>,
+        key: &Entity,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.events.push((*key, event.into()));
+    }
+
+    event_created_child!(MyWorld, ZwpLinuxBufferParamsV1, [
+        EVT_CREATED_OPCODE => (WlBuffer, LateInitObjectKey::new())
+    ]);
+}
+
 impl Dispatch<ZwpTabletSeatV2, Entity> for MyWorld {
     fn event(
         state: &mut Self,
@@ -394,6 +410,7 @@ macro_rules! push_or_queue_events {
     };
 }
 
+push_or_queue_events!(WlBuffer);
 push_or_queue_events!(ZwpTabletV2);
 push_or_queue_events!(ZwpTabletToolV2);
 push_or_queue_events!(ZwpTabletPadRingV2);

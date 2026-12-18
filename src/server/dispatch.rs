@@ -598,25 +598,34 @@ impl<S: X11Selection>
     }
 }
 
-impl<S: X11Selection>
-    Dispatch<
-        s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
-        c_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
-    > for InnerServerState<S>
+impl<S: X11Selection> Dispatch<s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, Entity>
+    for InnerServerState<S>
 {
     fn request(
         state: &mut Self,
         _: &wayland_server::Client,
         _: &s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         request: <s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1 as Resource>::Request,
-        c_params: &c_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        key: &Entity,
         _: &DisplayHandle,
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         use s_dmabuf::zwp_linux_buffer_params_v1::Request::*;
+        let params = state
+            .world
+            .query_one_mut::<&mut DmabufParams>(*key)
+            .unwrap();
+        let c_params = &params.client;
         match request {
-            // TODO: Xwayland doesn't actually seem to use the Create request, and I don't feel like implementing it...
-            Create { .. } => todo!(),
+            Create {
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                params.pending = true;
+                c_params.create(width, height, format, convert_wenum(flags));
+            }
             CreateImmed {
                 buffer_id,
                 width,
@@ -624,6 +633,7 @@ impl<S: X11Selection>
                 format,
                 flags,
             } => {
+                let c_params = c_params.clone();
                 let entity = state.world.reserve_entity();
                 let client = c_params.create_immed(
                     width,
@@ -653,10 +663,23 @@ impl<S: X11Selection>
                     modifier_lo,
                 );
             }
-            Destroy => {
-                c_params.destroy();
-            }
+            Destroy => {}
             _ => warn!("unhandled params request: {request:?}"),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _: wayland_server::backend::ClientId,
+        _: &s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        key: &Entity,
+    ) {
+        // Keep the proxy until we can release any buffer created after teardown.
+        if let Ok(params) = state.world.query_one_mut::<&DmabufParams>(*key)
+            && !params.pending
+        {
+            params.client.destroy();
+            let _ = state.world.despawn(*key);
         }
     }
 }
@@ -682,8 +705,13 @@ impl<S: X11Selection>
                 client.destroy();
             }
             CreateParams { params_id } => {
-                let c_params = client.create_params(&state.qh, ());
-                data_init.init(params_id, c_params);
+                let key = state.world.reserve_entity();
+                let params = DmabufParams {
+                    client: client.create_params(&state.qh, key),
+                    server: data_init.init(params_id, key),
+                    pending: false,
+                };
+                state.world.spawn_at(key, (params,));
             }
             GetDefaultFeedback { id } => {
                 let entity = state.world.reserve_entity();

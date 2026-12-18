@@ -332,6 +332,12 @@ macro_rules! impl_event {
     }
 }
 
+struct DmabufParams {
+    client: c_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    server: s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    pending: bool,
+}
+
 impl_event! {
 enum ObjectEvent {
     Surface(event::SurfaceEvents),
@@ -342,6 +348,7 @@ enum ObjectEvent {
     Touch(client::wl_touch::Event),
     Output(event::OutputEvent),
     Drm(wl_drm::client::wl_drm::Event),
+    DmabufParams(c_dmabuf::zwp_linux_buffer_params_v1::Event),
     DmabufFeedback(c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event),
     RelativePointer(zwp_relative_pointer_v1::Event),
     LockedPointer(zwp_locked_pointer_v1::Event),
