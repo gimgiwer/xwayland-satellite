@@ -18,6 +18,7 @@ use wayland_protocols::{
         },
         linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         pointer_constraints::zv1::server::{
+            zwp_confined_pointer_v1::{self, ZwpConfinedPointerV1},
             zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
             zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
         },
@@ -299,13 +300,46 @@ struct ActivationTokenData {
     constructed: bool,
 }
 
-pub struct LockedPointer {
+pub struct PointerConstraint<T> {
+    pub object: T,
     pub surface: SurfaceId,
     pub cursor_hint: Option<Vec2f>,
+    pub region: Option<RegionRects>,
+    pending_region: Option<Option<RegionRects>>,
+    pending_hint: Option<Vec2f>,
 }
+
+impl<T> PointerConstraint<T> {
+    fn new(object: T, surface: &WlSurface, region: Option<WlRegion>) -> Self {
+        Self {
+            object,
+            surface: SurfaceId::from(surface),
+            cursor_hint: None,
+            region: RegionState::snapshot(region),
+            pending_region: None,
+            pending_hint: None,
+        }
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        if self.surface == SurfaceId::from(surface) {
+            if let Some(region) = self.pending_region.take() {
+                self.region = region;
+            }
+            if let Some(hint) = self.pending_hint.take() {
+                self.cursor_hint = Some(hint);
+            }
+        }
+    }
+}
+
+pub type LockedPointer = PointerConstraint<ZwpLockedPointerV1>;
+pub type ConfinedPointer = PointerConstraint<ZwpConfinedPointerV1>;
+
 struct PointerState {
     pointer: WlPointer,
     locked: Option<LockedPointer>,
+    confined: Option<ConfinedPointer>,
 }
 
 struct State {
@@ -725,6 +759,14 @@ impl Server {
     #[track_caller]
     pub fn locked_pointer(&self) -> Option<&LockedPointer> {
         self.state.pointer.as_ref().unwrap().locked.as_ref()
+    }
+
+    pub fn confined_region(&self) -> Option<&RegionRects> {
+        self.confined_pointer()?.region.as_ref()
+    }
+
+    pub fn confined_pointer(&self) -> Option<&ConfinedPointer> {
+        self.state.pointer.as_ref().unwrap().confined.as_ref()
     }
 
     #[track_caller]
@@ -1464,6 +1506,7 @@ impl Dispatch<WlSeat, ()> for State {
                 state.pointer = Some(PointerState {
                     pointer: data_init.init(id, ()),
                     locked: None,
+                    confined: None,
                 });
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -2131,6 +2174,14 @@ impl Dispatch<WlSurface, ()> for State {
                 if let Some(region) = data.pending_input_region.take() {
                     data.input_region = region;
                 }
+                if let Some(pointer) = &mut state.pointer {
+                    if let Some(lock) = &mut pointer.locked {
+                        lock.commit(resource);
+                    }
+                    if let Some(confine) = &mut pointer.confined {
+                        confine.commit(resource);
+                    }
+                }
             }
             Destroy => {
                 let id = SurfaceId(resource.id().protocol_id());
@@ -2575,24 +2626,57 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
+            zwp_pointer_constraints_v1::Request::ConfinePointer {
+                id,
+                surface,
+                pointer,
+                region,
+                ..
+            } => {
+                let state = state.pointer.as_mut().unwrap();
+                assert_eq!(pointer, state.pointer);
+                assert!(state.confined.is_none());
+                state.confined = Some(ConfinedPointer::new(
+                    data_init.init(id, ()),
+                    &surface,
+                    region,
+                ));
+            }
             zwp_pointer_constraints_v1::Request::LockPointer {
                 id,
                 surface,
                 pointer,
-                region: _,
+                region,
                 lifetime: _,
             } => {
                 let pointer_state = state.pointer.as_mut().unwrap();
                 assert_eq!(pointer, pointer_state.pointer);
-                let surface_id = SurfaceId::from(&surface);
-
                 assert!(pointer_state.locked.is_none());
-                data_init.init(id, ());
-                pointer_state.locked = Some(LockedPointer {
-                    surface: surface_id,
-                    cursor_hint: None,
-                });
+                pointer_state.locked =
+                    Some(LockedPointer::new(data_init.init(id, ()), &surface, region));
             }
+            _ => todo!("{request:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpConfinedPointerV1,
+        request: <ZwpConfinedPointerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        let pointer = state.pointer.as_mut().unwrap();
+        match request {
+            zwp_confined_pointer_v1::Request::SetRegion { region } => {
+                pointer.confined.as_mut().unwrap().pending_region =
+                    Some(RegionState::snapshot(region));
+            }
+            zwp_confined_pointer_v1::Request::Destroy => pointer.confined = None,
             _ => todo!("{request:?}"),
         }
     }
@@ -2609,13 +2693,21 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
+            zwp_locked_pointer_v1::Request::Destroy => {
+                state.pointer.as_mut().unwrap().locked = None
+            }
+            zwp_locked_pointer_v1::Request::SetRegion { region } => {
+                let pointer = state.pointer.as_mut().unwrap();
+                pointer.locked.as_mut().unwrap().pending_region =
+                    Some(RegionState::snapshot(region));
+            }
             zwp_locked_pointer_v1::Request::SetCursorPositionHint {
                 surface_x,
                 surface_y,
             } => {
                 let state = state.pointer.as_mut().unwrap();
                 let lock = state.locked.as_mut().unwrap();
-                lock.cursor_hint = Some(Vec2f {
+                lock.pending_hint = Some(Vec2f {
                     x: surface_x,
                     y: surface_y,
                 });
