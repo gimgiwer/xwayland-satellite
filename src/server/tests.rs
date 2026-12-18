@@ -3005,27 +3005,172 @@ fn touch_fractional_scale() {
 
     let do_touch = |f: &mut TestFixture<_>, x, y| {
         f.testwl.touch().down(0, 0, &server_surface, 0, x, y);
+        f.testwl.touch().shape(0, 10.0, 6.0);
+        f.testwl.touch().orientation(0, -30.0);
+        f.testwl.touch().up(1, 1, 0);
+        f.testwl.touch().frame();
         f.testwl.dispatch();
         f.run();
         f.run();
         let events = &mut touch.data.events.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        let event = events.pop().unwrap();
-        let wl_touch::Event::Down { x, y, .. } = event else {
-            panic!("Got unexpected event: {event:?}");
+        let [
+            wl_touch::Event::Down { x, y, .. },
+            wl_touch::Event::Shape {
+                id: 0,
+                major,
+                minor,
+            },
+            wl_touch::Event::Orientation {
+                id: 0,
+                orientation: -30.0,
+            },
+            wl_touch::Event::Up { id: 0, .. },
+            wl_touch::Event::Frame,
+        ] = events.as_slice()
+        else {
+            panic!("Unexpected touch events: {events:?}");
         };
-        (x, y)
+        let point = (*x, *y, *major, *minor);
+        events.clear();
+        point
     };
 
-    let (x, y) = do_touch(&mut f, 20.0, 40.0);
-    assert_eq!(x, 20.0);
-    assert_eq!(y, 40.0);
+    assert_eq!(do_touch(&mut f, 20.0, 40.0), (20.0, 40.0, 10.0, 6.0));
 
     fractional.preferred_scale(180); // 1.5 scale
     f.run();
-    let (x, y) = do_touch(&mut f, 20.0, 40.0);
-    assert_eq!(x, 20.0 * 1.5);
-    assert_eq!(y, 40.0 * 1.5);
+    assert_eq!(do_touch(&mut f, 20.0, 40.0), (30.0, 60.0, 15.0, 9.0));
+}
+
+#[test]
+fn touch_surface_removal_cancels_the_last_contact() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+    let host = f.testwl.get_surface_data(id).unwrap().surface.clone();
+    f.testwl.touch().down(1, 1, &host, 7, 4.0, 5.0);
+    f.testwl.touch().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    f.satellite.unmap_window(win);
+    surface.obj.destroy();
+    f.run();
+    f.testwl.touch().motion(2, 7, 15.0, 25.0);
+    f.testwl.touch().shape(7, 10.0, 6.0);
+    f.testwl.touch().orientation(7, 45.0);
+    f.testwl.touch().up(2, 3, 7);
+    f.testwl.touch().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert!(matches!(
+        touch.data.events.lock().unwrap().as_slice(),
+        [
+            wl_touch::Event::Down { id: 7, .. },
+            wl_touch::Event::Frame,
+            wl_touch::Event::Cancel,
+        ]
+    ));
+}
+
+#[test]
+fn touch_contacts_and_pointer_keep_independent_focus() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let (_, a) = f.create_toplevel(&comp, Window::new(1));
+    let (_, b) = f.create_toplevel(&comp, Window::new(2));
+    let surface_a = f.testwl.get_surface_data(a).unwrap().surface.clone();
+    let surface_b = f.testwl.get_surface_data(b).unwrap().surface.clone();
+    let b_entity = f.satellite.windows[&Window::new(2)];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(b_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    f.testwl.move_pointer_to(a, 1.0, 2.0);
+    f.testwl.touch().down(1, 1, &surface_a, 3, 1.0, 2.0);
+    f.testwl.touch().down(2, 2, &surface_b, 7, 1.0, 2.0);
+    f.testwl.touch().motion(3, 3, 4.0, 5.0);
+    f.testwl.touch().motion(4, 7, 6.0, 7.0);
+    f.testwl.touch().up(3, 5, 7);
+    f.testwl.touch().motion(6, 3, 8.0, 9.0);
+    f.testwl.touch().frame();
+    f.testwl.pointer().motion(7, 10.0, 11.0);
+    f.testwl.touch().cancel();
+    f.testwl.pointer().motion(8, 12.0, 13.0);
+    f.testwl.pointer().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+
+    let events = touch.data.events.lock().unwrap();
+    let motions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            wl_touch::Event::Motion { id, x, y, .. } => Some((*id, *x, *y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(motions, [(3, 4.0, 5.0), (7, 12.0, 14.0), (3, 8.0, 9.0)]);
+    assert!(matches!(events.last(), Some(wl_touch::Event::Cancel)));
+    let motions: Vec<_> = pointer
+        .data
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            Ev::<WlPointer>::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => Some((*surface_x, *surface_y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(motions, [(10.0, 11.0), (12.0, 13.0)]);
+}
+
+#[test]
+fn touch_release_only_retires_its_own_contacts() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let old = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let (_, id) = f.create_toplevel(&comp, Window::new(1));
+    let surface = f.testwl.get_surface_data(id).unwrap().surface.clone();
+    f.testwl.touch().down(1, 1, &surface, 0, 2.0, 3.0);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    old.obj.release();
+    f.run();
+    assert_eq!(
+        f.satellite
+            .world
+            .query::<&super::event::TouchFocus>()
+            .iter()
+            .count(),
+        0
+    );
+
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    f.run();
+    f.testwl.touch().down(2, 2, &surface, 0, 4.0, 5.0);
+    f.testwl.touch().up(3, 3, 0);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert!(matches!(
+        touch.data.events.lock().unwrap().as_slice(),
+        [
+            wl_touch::Event::Down { id: 0, .. },
+            wl_touch::Event::Up { id: 0, .. },
+        ]
+    ));
 }
 
 #[test]
